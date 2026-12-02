@@ -434,21 +434,33 @@ async function checkUrl(u) {
     if (addrs.some((a) => isPrivateIp(a.address))) throw new Error("열 수 없는 주소예요.");
     return url;
 }
-const pageCache = new Map();      // 주소 -> { page, at }
-const CACHE_MS = 10 * 60000;
+const pageCache = new Map();      // 주소 -> { page, at, q }  (q: 품질 3=그리기목록, 2=CSS, 1=글만)
+const CACHE_MS = 10 * 60000;      // 잘 된 결과(스타일 포함) 캐시 시간
+const BAD_CACHE_MS = 30 * 1000;   // 망가진 결과(글만/CSS 없음)는 잠깐만 캐시 → 곧 다시 시도
+const STALE_MS = 30 * 60000;      // 새 렌더가 망가졌을 때 이전의 잘 된 결과를 대신 쓰는 최대 보관 시간
 const noScriptHosts = new Set();  // 스크립트 주입이 막힌 사이트 (CSP 등)
 const EXTRACT_SRC = fs.readFileSync(path.join(__dirname, "extract.js"), "utf8");
 
 const inflight = new Map();       // 지금 가져오는 중인 주소 -> Promise (같은 주소를 동시에 두 번 가져오지 않게)
 async function loadPage(u) {
     const hit = pageCache.get(u);
-    if (hit && Date.now() - hit.at < CACHE_MS) { log("캐시 사용", u.slice(0, 80)); return hit.page; }
+    if (hit) {
+        const ttl = hit.q >= 2 ? CACHE_MS : BAD_CACHE_MS;   // 잘 된 건 오래, 망가진 건 잠깐만
+        if (Date.now() - hit.at < ttl) { log("캐시 사용", u.slice(0, 80)); return hit.page; }
+    }
     if (inflight.has(u)) return inflight.get(u);
     const p = loadPageFresh(u);
     inflight.set(u, p);
     let page;
     try { page = await p; } finally { inflight.delete(u); }
-    pageCache.set(u, { page, at: Date.now() });
+    const q = (page && page._q) || 1;
+    // 새 렌더가 망가졌는데(글만) 예전에 잘 된 결과가 아직 쓸 만하면, 그걸 대신 내보내고 유지한다
+    if (q < 2 && hit && hit.q >= 2 && Date.now() - hit.at < STALE_MS) {
+        log("렌더 품질 낮음 → 이전 스타일 결과 사용", u.slice(0, 80));
+        pageCache.set(u, { page: hit.page, at: hit.at, q: hit.q });   // 타임스탬프 유지 → STALE_MS 지나면 자연히 재시도
+        return hit.page;
+    }
+    pageCache.set(u, { page, at: Date.now(), q });
     if (pageCache.size > 150) pageCache.delete(pageCache.keys().next().value);
     return page;
 }
@@ -497,7 +509,7 @@ async function loadPageFresh(u) {
     // 1순위: 진짜 브라우저가 그린 결과(그리기 목록)
     let r = await within(renderedP, left() - 4000);
     if (r === undefined) { log("렌더링이 늦어져 건너뜀", url.href.slice(0, 80)); r = null; }
-    if (r && r.dl) return { title: r.title, html: r.dl, mode: "paint" };
+    if (r && r.dl) return { title: r.title, html: r.dl, mode: "paint", _q: 3 };
     // 2순위: 엔트리가 직접 해석할 HTML (렌더링된 HTML 이 있으면 그걸로)
     const text = r && r.html ? r.html : direct ? direct.text : null;
     if (!text) throw directErr || new Error("페이지를 가져오지 못했어요.");
@@ -507,12 +519,15 @@ async function loadPageFresh(u) {
             if (sheets === undefined) throw new Error("스타일을 가져오는 데 시간이 너무 걸림");
             const page = styledSimplify(text, url.href, sheets, { maxChars: cap });
             log("CSS", "시트", sheets.length, "규칙", page.rules, "클래스", page.classes, "노드", page.nodes, "영역", page.root, page.timedOut ? "(시간 초과로 일부만)" : "");
+            page._q = 2;   // CSS 포함
             return page;
         } catch (e) {
             log("CSS 처리 실패, 글만 보냄:", e && e.message);
         }
     }
-    return simplify(text, url.href, { maxChars: cap });
+    const plain = simplify(text, url.href, { maxChars: cap });
+    plain._q = 1;   // 글만 (CSS 없음) → 잠깐만 캐시되고 곧 재시도
+    return plain;
 }
 // Cloudflare Browser Run: 진짜 브라우저로 페이지를 열고, 그 안에서 extract.js 를 실행해
 // "어디에 어떤 상자와 글자가 있는지"(그리기 목록)를 받아 온다.
